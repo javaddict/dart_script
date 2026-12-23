@@ -110,10 +110,10 @@ packages:
     description:
       path: "."
       ref: HEAD
-      resolved-ref: "9145b322adec3c6063d626bc3771edce5ebb1e03"
+      resolved-ref: "0709d8ec579698876fad939088ded17e95683c59"
       url: "https://github.com/javaddict/dart_cli.git"
     source: git
-    version: "1.0.0"
+    version: "2.0.0"
   dart_console:
     dependency: "direct main"
     description:
