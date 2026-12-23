@@ -8,7 +8,8 @@
             "name": "dart_script",
             "request": "launch",
             "type": "dart",
-            "args": ["/Users/ckchen/Documents/GitHub/folk_magic/bin/saber_run.dart"]
+            "args": ["/Users/ckchen/Documents/GitHub/folk_magic/bin/saber_run.dart"],
+            // "cwd": "/Users/ckchen/Downloads/saber_run",
         }
     ]
 }
