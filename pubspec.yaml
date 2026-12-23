@@ -4,11 +4,13 @@ version: 1.0.0
 publish_to: none
 
 environment:
-  sdk: ^3.8.1
+  sdk: ^3.14.0
 
 dependencies:
+  analyzer: ^14.8.0
   args:
   async:
+  crypto:
   dart_cli:
     git:
       url: https://github.com/javaddict/dart_cli.git
@@ -16,6 +18,7 @@ dependencies:
   glob:
   path:
   uuid:
+  yaml:
 
 dev_dependencies:
   lints:

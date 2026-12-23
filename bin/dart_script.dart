@@ -3,16 +3,9 @@ import 'dart:convert';
 
 import 'package:args/args.dart';
 import 'package:dart_cli/dart_cli.dart';
+import 'package:dart_script/script_info.dart';
+import 'package:dart_script/sdk.dart';
 import 'package:path/path.dart';
-
-final _sources = <String>{};
-final _sourceMap = <String, String>{};
-final _packages = <(String, String, String)>{};
-
-final dartSdkVersion = [
-  'dart',
-  '--version',
-].run(showCommand: false, showMessages: false).output.split(' ')[3];
 
 void main(List<String> arguments) async {
   final parser = ArgParser(allowTrailingOptions: false)
@@ -89,146 +82,19 @@ void main(List<String> arguments) async {
     exit(0);
   }
 
-  if (!shadowProject.exists()) {
-    shadowProject.createDir();
-  }
-  final sourceMapFile = join(shadowProject, 'source_map.json');
-  final pubspec = join(shadowProject, 'pubspec.yaml');
-
-  bool isRebuild = false;
-  bool projectRebuilt = false;
-  bool packagesChanged = false;
-  void createProject() {
-    print('[dart_script] ${isRebuild ? 'Re-build' : 'Build'} the environment.');
-    shadowProject.find('*.aot').forEach(delete);
-
-    _getProjectInfo(mainSource);
-    _checkPackages();
-
-    // Copy sources and build the source map
-    var nearestRoot = dirname(mainSource);
-    for (final source in _sources) {
-      while (!isWithin(nearestRoot, source)) {
-        nearestRoot = dirname(nearestRoot);
-      }
-    }
-    _sourceMap.clear();
-    for (final source in _sources) {
-      final rp = relative(source, from: nearestRoot);
-      final shadowSource = join(shadowProject, rp);
-      dirname(shadowSource).createDir();
-      if (!shadowSource.exists() || source.isNewerThan(shadowSource)) {
-        source.copyTo(shadowSource);
-      }
-      _sourceMap[source] = rp;
-    }
-    sourceMapFile.write(jsonEncode(_sourceMap), clearFirst: true);
-    // TODO: sources may not have a common root. In Windows, we use the drive letter as the root.
-
-    final oldPackages = <(String, String)>{};
-    if (pubspec.isFile()) {
-      final lines = pubspec.readLines();
-      var i = 0;
-      for (; i < lines.length && lines[i] != 'dependencies:'; i++) {}
-      for (++i; i < lines.length; i++) {
-        var line = lines[i];
-        while (i + 1 < lines.length && lines[i + 1].startsWith('    ')) {
-          line += '\n${lines[i + 1]}';
-          lines.removeAt(i + 1);
-        }
-        line = line.replaceAll('\n      ', '>>').replaceAll('\n    ', '>');
-        final j = line.indexOf(': ');
-        oldPackages.add((line.substring(2, j), line.substring(j + 2)));
-      }
-    }
-
-    // Compare packages and update pubspec.yaml only if changed
-    final newPackages = _packages.map((e) => (e.$1, e.$2)).toSet();
-    if (!(newPackages.length == oldPackages.length &&
-        newPackages.containsAll(oldPackages) &&
-        oldPackages.containsAll(newPackages))) {
-      pubspec.clear();
-      pubspec.writeln('''name: ${basenameWithoutExtension(mainSource)}
-environment:
-  sdk: ^$dartSdkVersion
-dependencies:''');
-      for (final (name, version) in newPackages) {
-        pubspec.writeln(
-          '  $name: ${version.replaceAll('>>', '\n      ').replaceAll('>', '\n    ')}',
-        );
-      }
-      packagesChanged = true;
-    }
-
-    projectRebuilt = true;
-  }
-
-  if (!sourceMapFile.isFile()) {
-    print('[dart_script] First-time execution.');
-    createProject();
-  }
-  final jsonContent = sourceMapFile.readLines().join();
-  _sourceMap.addAll(Map<String, String>.from(jsonDecode(jsonContent)));
-
-  final shadow = _sourceMap[mainSource]!;
-  if (mainSource.isNewerThan(join(shadowProject, shadow))) {
-    print('[dart_script] The script had changed.');
-    isRebuild = true;
-    createProject();
-  }
-
-  for (final MapEntry(key: source, value: shadow) in _sourceMap.entries) {
-    if (source == mainSource) {
-      continue;
-    }
-    if (!source.isFile() || source.isNewerThan(join(shadowProject, shadow))) {
-      print('[dart_script] Related scripts had changed.');
-      isRebuild = true;
-      createProject();
-      break;
-    }
-  }
-
   final snapshot = join(
     shadowProject,
     '${basename(mainSource)}-$dartSdkVersion.aot',
   );
-  if (!snapshot.isFile()) {
-    if (!projectRebuilt) {
-      print('[dart_script] Dart SDK had changed.');
-    }
-
-    if (packagesChanged) {
-      print('[dart_script] Import packages.');
-      if (localPubCache != null) {
-        env['PUB_CACHE'] = localPubCache;
-      }
-      final r = [
-        'dart',
-        'pub',
-        'get',
-        if (localPubCache != null) '--offline',
-      ].run(at: shadowProject, showCommand: false, showMessages: false);
-      if (!r.ok) {
-        stderr.writeln('[dart_script] Failed to import packages.');
-        r.errors.forEach(stderr.writeln);
-        exit(r.exitCode);
-      }
-    }
-
-    print('[dart_script] Compile the script.');
-    final r = [
-      'dart',
-      'compile',
-      'aot-snapshot',
-      shadow,
-      '-o',
-      snapshot,
-    ].run(at: shadowProject, showCommand: false, showMessages: false);
-    if (!r.ok) {
-      stderr.writeln('[dart_script] Failed to compile the script.');
-      r.errors.forEach(stderr.writeln);
-      exit(r.exitCode);
+  final state = _State.load(shadowProject);
+  final reason = state.whyOutdated(mainSource, snapshot);
+  if (reason != null) {
+    print('[dart_script] $reason');
+    try {
+      _build(state, mainSource, snapshot, localPubCache);
+    } on ScriptException catch (e) {
+      stderr.writeln('[dart_script] $e');
+      exit(1);
     }
   }
 
@@ -236,12 +102,12 @@ dependencies:''');
   if (commandOutputPath != null) {
     final cmdFile = commandOutputPath;
     cmdFile.write(
-      'dartaotruntime $snapshot ${positionalArgs.concatenate()}',
+      [dartAotRuntime, snapshot, ...positionalArgs].concatenate(),
       clearFirst: true,
     );
   } else {
     final r = await [
-      'dartaotruntime',
+      dartAotRuntime,
       snapshot,
       ...positionalArgs,
     ].running(showCommand: false, interactive: true);
@@ -249,77 +115,158 @@ dependencies:''');
   }
 }
 
-final _import1 = RegExp('^import ["\']dart:.+["\'];\$');
-
-final _import2 = RegExp(
-  '^import ["\']package:(.+)/.+\\.dart["\'].*;(?:\\s*//\\s*(.+))?\$',
-);
-
-final _import3 = RegExp('^import ["\'](.+)["\'];\$');
-
-void _getProjectInfo(String file) {
-  final source = canonicalize(file);
-  _sources.add(source);
-  for (final line in source.readLines()) {
-    if (_import1.hasMatch(line)) {
-      continue;
-    }
-    var m = _import2.firstMatch(line);
-    if (m != null) {
-      final name = m[1]!;
-      final version = m[2] ?? '';
-      _packages.add((name, version, source));
-      continue;
-    }
-    m = _import3.firstMatch(line);
-    if (m != null) {
-      final anotherSource = canonicalize(join(dirname(source), m[1]!));
-      if (!_sources.contains(anotherSource)) {
-        _getProjectInfo(anotherSource);
-      }
-    }
-  }
-}
-
-void _checkPackages() {
-  final map = <String, (String, String)>{};
-  for (final (name, version, source) in _packages) {
-    if (map.containsKey(name)) {
-      final (currentVersion, currentSource) = map[name]!;
-      if (version != currentVersion) {
-        final resolved = _resolveVersions(
-          version,
-          source,
-          currentVersion,
-          currentSource,
-        );
-        if (resolved == null) {
-          stderr.writeln(
-            '[dart_script] Found conflicting versions for "$name":',
-          );
-          stderr.writeln('  $currentVersion in $currentSource');
-          stderr.writeln('  $version in $source');
-          exit(1);
-        } else {
-          map[name] = resolved;
-        }
-      }
-    } else {
-      map[name] = (version, source);
-    }
-  }
-  _packages.clear();
-  for (final MapEntry(key: name, value: version) in map.entries) {
-    _packages.add((name, version.$1, version.$2));
-  }
-}
-
-(String, String)? _resolveVersions(
-  String versionA,
-  String sourceA,
-  String versionB,
-  String sourceB,
+/// Brings the shadow project, which holds everything but the sources, up to date
+/// and compiles the script.
+void _build(
+  _State state,
+  String mainSource,
+  String snapshot,
+  String? localPubCache,
 ) {
-  // TODO: should resolve those with versions like "^1.5.9" and "^1.6.3"
-  return null;
+  final shadowProject = state.shadowProject;
+  if (join(shadowProject, 'source_map.json').exists()) {
+    // It was created by an old version, which copied the sources into it.
+    shadowProject.delete();
+  }
+  shadowProject.createDir();
+  state.clearSources();
+  shadowProject.find('*.aot').forEach(delete);
+
+  final script = ScriptInfo(mainSource);
+  // JSON is also valid YAML.
+  final pubspec = const JsonEncoder.withIndent('  ').convert({
+    'name': 'dart_script_environment',
+    'environment': {'sdk': '^$dartSdkVersion'},
+    'dependencies': script.packages,
+  });
+  final packageConfig = join(
+    shadowProject,
+    '.dart_tool',
+    'package_config.json',
+  );
+
+  if (pubspec != state.pubspec || !packageConfig.isFile()) {
+    print('[dart_script] Import packages.');
+    // Forget the old state first, so that this is done again next time if it
+    // fails or gets interrupted.
+    state.clear();
+    join(shadowProject, 'pubspec.yaml').write(pubspec, clearFirst: true);
+    if (localPubCache != null) {
+      env['PUB_CACHE'] = localPubCache;
+    }
+    final r = [
+      dart,
+      'pub',
+      'get',
+      if (localPubCache != null) '--offline',
+    ].run(at: shadowProject, showCommand: false, showMessages: false);
+    if (!r.ok) {
+      stderr.writeln('[dart_script] Failed to import packages.');
+      r.errors.forEach(stderr.writeln);
+      exit(r.exitCode);
+    }
+    state.savePackages(pubspec);
+  }
+
+  // Compile the script through an entry in the shadow project. If the script were
+  // given directly, `dart compile` would first run `dart pub get` for the project
+  // in which the script is located.
+  final entry = join(shadowProject, 'entry.dart');
+  final uri = '${toUri(mainSource)}'
+      .replaceAll("'", '%27')
+      .replaceAll(r'$', '%24');
+  entry.write("export '$uri' show main;\n", clearFirst: true);
+
+  print('[dart_script] Compile the script.');
+  final r = [
+    dart,
+    'compile',
+    'aot-snapshot',
+    '--packages=$packageConfig',
+    entry,
+    '-o',
+    snapshot,
+  ].run(at: shadowProject, showCommand: false, showMessages: false);
+  if (!r.ok) {
+    stderr.writeln('[dart_script] Failed to compile the script.');
+    r.errors.forEach(stderr.writeln);
+    exit(r.exitCode);
+  }
+  state.saveSources(script.sources);
+}
+
+/// What has been done successfully in a shadow project.
+class _State {
+  final String shadowProject;
+  final Map<String, Object?> _values;
+
+  _State._(this.shadowProject, this._values);
+
+  factory _State.load(String shadowProject) {
+    var values = <String, Object?>{};
+    final file = File(join(shadowProject, 'state.json'));
+    if (file.existsSync()) {
+      try {
+        values = jsonDecode(file.readAsStringSync()) as Map<String, Object?>;
+      } on FormatException {
+        // It's incomplete, so start over.
+      }
+    }
+    return _State._(shadowProject, values);
+  }
+
+  /// The pubspec whose packages have been imported.
+  String? get pubspec => _values['pubspec'] as String?;
+
+  /// The files from which the snapshot was compiled, with their hashes.
+  Map<String, Object?>? get _sources =>
+      _values['sources'] as Map<String, Object?>?;
+
+  /// Returns `null` if the snapshot can be used as it is.
+  String? whyOutdated(String mainSource, String snapshot) {
+    final sources = _sources;
+    if (_values.isEmpty) {
+      return 'First-time execution.';
+    }
+    if (sources == null) {
+      return 'The last build was not finished.';
+    }
+    if (sources[mainSource] != hashFile(mainSource)) {
+      return 'The script had changed.';
+    }
+    if (sources.entries.any((e) => e.value != hashFile(e.key))) {
+      return 'Related scripts had changed.';
+    }
+    if (!snapshot.isFile()) {
+      return 'Dart SDK had changed.';
+    }
+    return null;
+  }
+
+  void clear() {
+    _values.clear();
+    _save();
+  }
+
+  void clearSources() {
+    _values.remove('sources');
+    _save();
+  }
+
+  void savePackages(String pubspec) {
+    _values['pubspec'] = pubspec;
+    _save();
+  }
+
+  void saveSources(Map<String, String> sources) {
+    _values['sources'] = sources;
+    _save();
+  }
+
+  void _save() {
+    join(
+      shadowProject,
+      'state.json',
+    ).write(jsonEncode(_values), clearFirst: true);
+  }
 }
